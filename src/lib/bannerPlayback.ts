@@ -3,7 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { logger } from './logger';
-import { getSignedObjectUrl, getS3PublicUrl } from './s3';
+import { getSignedObjectUrl, getS3PublicUrl, toSpacesCdnUrl } from './s3';
 import { findDiskHlsMaster, toAbsoluteUrl } from './urlHelper';
 import { calculateEpisodeStartSeconds } from './videoPreview';
 
@@ -105,11 +105,15 @@ export function contentIsSeries(banner?: any, content?: any): boolean {
   return !!content?.totalSeasons;
 }
 
+const isPlaylistUrl = (url: string) => /\.m3u8(?:[?#]|$)/i.test(url);
+
+const playbackUrl = (url: string) => toSpacesCdnUrl(url);
+
 /**
  * Turn a stored trailer/video value into an absolute URL ExoPlayer can open.
- * Website banners already do this (sign `media/` and `hls/` keys). App banner
- * and explore responses were prefixing those keys with `/uploads/`, which the
- * phone cannot play.
+ * HLS stays on the public CDN so relative segments resolve. Progressive files
+ * are signed (objects are private) and then pointed at the Spaces CDN host —
+ * the origin host plays, but the first byte is several times slower.
  */
 export async function resolveStoredMediaUrl(
   request: FastifyRequest | null | undefined,
@@ -120,26 +124,22 @@ export async function resolveStoredMediaUrl(
   if (!trimmed) return null;
 
   const key = extractStorageKey(trimmed);
-  const playlist = /\.m3u8(?:[?#]|$)/i.test(key || trimmed);
+  const playlist = isPlaylistUrl(key || trimmed);
 
-  if (key && deps.localFileUrl) {
-    const local = deps.localFileUrl(key);
-    if (local && /^https?:\/\//i.test(local)) return local;
-  }
-
-  if (key) {
+  const fromRemote = async (): Promise<string | null> => {
+    if (!key) return null;
     if (playlist && deps.publicUrl) {
       try {
         const pub = await deps.publicUrl(key);
-        if (pub && /^https?:\/\//i.test(pub)) return pub;
+        if (pub && /^https?:\/\//i.test(pub)) return playbackUrl(pub);
       } catch (error) {
         logger.warn({ error, key }, 'Public HLS URL failed; trying a signed URL');
       }
     }
-    if (deps.sign) {
+    if (!playlist && deps.sign) {
       try {
         const signed = await deps.sign(key);
-        if (signed && /^https?:\/\//i.test(signed)) return signed;
+        if (signed && /^https?:\/\//i.test(signed)) return playbackUrl(signed);
       } catch (error) {
         logger.warn({ error, key }, 'Signed media URL failed; trying the public URL');
       }
@@ -147,16 +147,27 @@ export async function resolveStoredMediaUrl(
     if (deps.publicUrl) {
       try {
         const pub = await deps.publicUrl(key);
-        if (pub && /^https?:\/\//i.test(pub)) return pub;
+        if (pub && /^https?:\/\//i.test(pub)) return playbackUrl(pub);
       } catch (error) {
         logger.warn({ error, key }, 'Public media URL failed');
       }
     }
+    return null;
+  };
+
+  const remote = await fromRemote();
+  if (remote) return remote;
+
+  if (key && deps.localFileUrl) {
+    const local = deps.localFileUrl(key);
+    if (local && /^https?:\/\//i.test(local)) return local;
   }
 
   if (/^https?:\/\//i.test(trimmed)) {
-    if (/^http:\/\/(?:www\.)?tataiya\.in/i.test(trimmed)) return trimmed.replace(/^http:\/\//i, 'https://');
-    return trimmed;
+    const absolute = /^http:\/\/(?:www\.)?tataiya\.in/i.test(trimmed)
+      ? trimmed.replace(/^http:\/\//i, 'https://')
+      : trimmed;
+    return playbackUrl(absolute);
   }
 
   const local = deps.absoluteLocal?.(request, trimmed) || null;
@@ -200,26 +211,59 @@ async function firstResolved(
   return null;
 }
 
+const storageIdentity = (value?: string | null): string | null => {
+  const raw = nonempty(value);
+  if (!raw) return null;
+  const key = extractStorageKey(raw);
+  return (key || raw).split(/[?#]/)[0].replace(/\/+$/, '').toLowerCase();
+};
+
 export async function resolveContentPlayback(
   input: PreviewInput,
   resolve: (raw: string | null | undefined) => Promise<string | null>
 ): Promise<PlaybackFields> {
   const trailerCandidates = [input.bannerTrailer, input.contentTrailer, input.isSeries ? input.episodeTrailer : null];
-  const fileTrailer = await firstResolved(trailerCandidates, resolve, (url) => !isExternalEmbed(url));
-  const embedTrailer = fileTrailer
+  const episodeVideos = input.isSeries ? input.episodeVideos || [] : [];
+  const sourceVideos = [...episodeVideos, ...(input.contentVideos || [])];
+  const sourceIds = new Set(
+    sourceVideos.map((value) => storageIdentity(value)).filter((value): value is string => !!value)
+  );
+
+  // A real trailer playlist (or a transcode of that trailer) starts on the first
+  // segment. A different progressive promo file is next. A "trailer" that is
+  // actually the full episode/movie object is not a promo — play its HLS ladder
+  // instead of the multi-gigabyte MP4.
+  const hlsTrailer = await firstResolved(
+    trailerCandidates,
+    resolve,
+    (url) => isPlaylistUrl(url) && !isExternalEmbed(url)
+  );
+  const distinctTrailer = hlsTrailer
+    ? null
+    : await firstResolved(trailerCandidates, resolve, (url) => {
+        if (isExternalEmbed(url) || isPlaylistUrl(url)) return false;
+        const id = storageIdentity(url);
+        return !(id && sourceIds.has(id));
+      });
+  const trailerPick = hlsTrailer || distinctTrailer;
+  const hlsSource = trailerPick
+    ? null
+    : await firstResolved(sourceVideos, resolve, (url) => isPlaylistUrl(url) && !isExternalEmbed(url));
+  const fileFallback = trailerPick || hlsSource
+    ? null
+    : await firstResolved(sourceVideos, resolve, (url) => !isExternalEmbed(url));
+  const embedTrailer = trailerPick || hlsSource || fileFallback
     ? null
     : await firstResolved(trailerCandidates, resolve, (url) => isExternalEmbed(url));
 
-  const fileFallback = await firstResolved(
-    [...(input.isSeries ? input.episodeVideos || [] : []), ...(input.contentVideos || [])],
-    resolve,
-    (url) => !isExternalEmbed(url)
-  );
-
-  const playable = fileTrailer || fileFallback || embedTrailer;
-  const isTrailer = !!fileTrailer || (!fileFallback && !!embedTrailer);
-  const usedEpisode = !fileTrailer && !!fileFallback && !!input.isSeries && (input.episodeVideos || []).some((value) => nonempty(value));
-  const startSeconds = isTrailer
+  const playable = trailerPick || hlsSource || fileFallback || embedTrailer;
+  const isTrailer = !!trailerPick || (!hlsSource && !fileFallback && !!embedTrailer);
+  const playableIsHls = !!(playable && isPlaylistUrl(playable));
+  const usedEpisode = !trailerPick && !!playable && !!input.isSeries && episodeVideos.some((value) => nonempty(value));
+  // Progressive files must start at byte 0. A 5-minute seek into a full MP4
+  // forces the player to walk a huge index before the first frame. HLS can
+  // open the segment at the preview offset directly.
+  const startSeconds = isTrailer || !playableIsHls
     ? 0
     : (input.episodeStartSeconds && input.episodeStartSeconds > 0
         ? input.episodeStartSeconds
@@ -259,6 +303,41 @@ const diskMaster = (id: unknown, folder: 'episodes' | 'tv-shows' | 'movies') => 
   return findDiskHlsMaster(String(id), folder);
 };
 
+async function defaultTrailerHlsFinder(keys: string[]): Promise<string | null> {
+  const { MediaFileModel } = await import('../models/MediaFile');
+  const file = await MediaFileModel.findOne({
+    s3Key: { $in: keys },
+    hlsStatus: 'completed',
+    hlsMasterPlaylistUrl: { $regex: /\.m3u8(?:[?#]|$)/i },
+  })
+    .select('hlsMasterPlaylistUrl')
+    .lean();
+  const playlist = file?.hlsMasterPlaylistUrl;
+  return playlist && isPlaylistUrl(playlist) ? playlist : null;
+}
+
+/** HLS package for a trailer/source key, when transcoding has finished. */
+export async function lookupReadyTrailerHls(
+  values: Array<string | null | undefined>,
+  findHls: (keys: string[]) => Promise<string | null> = defaultTrailerHlsFinder
+): Promise<string | null> {
+  const keys = [
+    ...new Set(
+      values
+        .map((value) => (nonempty(value) ? extractStorageKey(value) : null))
+        .filter((key): key is string => !!key)
+    ),
+  ];
+  if (keys.length === 0) return null;
+  try {
+    const url = await findHls(keys);
+    return url && isPlaylistUrl(url) ? url : null;
+  } catch (error) {
+    logger.warn({ error }, 'Banner trailer HLS lookup failed');
+    return null;
+  }
+}
+
 export async function playbackForDocuments(
   request: FastifyRequest | null | undefined,
   docs: { banner?: any; content?: any; episode?: any }
@@ -268,10 +347,15 @@ export async function playbackForDocuments(
   const contentId = content?._id || content?.id;
   const episodeId = episode?._id || episode?.id;
   const resolve = createRequestMediaResolver(request);
+  const trailerHls = await lookupReadyTrailerHls([
+    banner?.trailerUrl,
+    content?.trailerUrl,
+    isSeries ? episode?.trailerUrl : null,
+  ]);
 
   return resolveContentPlayback(
     {
-      bannerTrailer: banner?.trailerUrl,
+      bannerTrailer: trailerHls || banner?.trailerUrl,
       contentTrailer: content?.trailerUrl,
       episodeTrailer: episode?.trailerUrl,
       episodeVideos: [

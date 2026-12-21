@@ -89,4 +89,6 @@ const MediaFileSchema = new Schema<IMediaFile>(
   { timestamps: true }
 );
 
+MediaFileSchema.index({ s3Key: 1, hlsStatus: 1 });
+
 export const MediaFileModel = mongoose.model<IMediaFile>("MediaFile", MediaFileSchema);
