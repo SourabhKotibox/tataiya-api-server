@@ -6,8 +6,8 @@ import { UserLikeModel } from '../models/UserLike';
 import { UserWishlistModel } from '../models/UserWishlist';
 import { UserWatchProgressModel } from '../models/UserWatchProgress';
 import { UserDownloadModel } from '../models/UserDownload';
-import { SubscriptionModel } from '../models/Subscription';
 import { logger } from '../lib/logger';
+import { findLiveSubscription } from '../lib/subscriptionExpiry';
 import { buildShareUrl } from '../lib/config';
 import { QUALITY_LABELS, QUALITY_PLAN_GATE } from './watchController';
 import { normalizePlanKey } from './subscriptionController';
@@ -60,13 +60,7 @@ const getOptionalUser = async (request: FastifyRequest): Promise<{ userId: strin
     if (!decoded?.id) return null;
 
     const userId = decoded.id;
-    const liveSub = await SubscriptionModel.findOne({
-      userId,
-      status: 'active',
-      $or: [{ endDate: { $gte: new Date() } }, { endDate: null }, { endDate: { $exists: false } }],
-    })
-      .sort({ endDate: -1 })
-      .lean();
+    const liveSub = await findLiveSubscription(userId);
 
     if (liveSub) {
       const livePlan = normalizePlanKey(liveSub.plan);

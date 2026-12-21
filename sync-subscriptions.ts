@@ -41,11 +41,13 @@ async function main() {
   console.log('Fixed Standard plan → 1 Month');
 
   const now = new Date();
+  // Only rows still inside their window. Missing or past end dates are not active;
+  // the API sweep marks those inactive and sets the user to expired.
   const activeSubs = await db
     .collection('subscriptions')
     .find({
       status: 'active',
-      $or: [{ endDate: { $gte: now } }, { endDate: null }, { endDate: { $exists: false } }],
+      endDate: { $gt: now },
     })
     .toArray();
 
@@ -97,7 +99,7 @@ async function main() {
     const still = await db.collection('subscriptions').findOne({
       userId: u._id,
       status: 'active',
-      $or: [{ endDate: { $gte: now } }, { endDate: null }, { endDate: { $exists: false } }],
+      endDate: { $gt: now },
     });
     if (!still) {
       await db.collection('users').updateOne(
@@ -105,7 +107,7 @@ async function main() {
         {
           $set: {
             subscriptionPlan: 'free',
-            subscriptionStatus: 'inactive',
+            subscriptionStatus: 'expired',
             subscriptionPlanId: null,
             updatedAt: new Date(),
           },

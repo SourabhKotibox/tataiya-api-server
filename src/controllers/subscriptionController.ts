@@ -5,6 +5,7 @@ import { PlanLimitModel } from '../models/PlanLimit';
 import { SettingsModel } from '../models/Settings';
 import { UserModel } from '../models/User';
 import { describePlanPeriod } from '../lib/planPeriod';
+import { expireDueSubscriptions, findLiveSubscription } from '../lib/subscriptionExpiry';
 
 const roundCurrency = (value: number) => Math.round(value * 100) / 100;
 
@@ -13,8 +14,10 @@ const toNumber = (value: unknown, fallback = 0) => {
   return Number.isFinite(numeric) ? numeric : fallback;
 };
 
-const formatDate = (value: Date | string) => {
+const formatDate = (value: Date | string | null | undefined) => {
+  if (!value) return '';
   const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
   return date.toISOString().split('T')[0];
 };
 
@@ -193,6 +196,7 @@ const buildSubscriptionPayload = async (body: Record<string, any>, existing?: an
 
 export const listSubscriptions = async (request: FastifyRequest, reply: FastifyReply) => {
   try {
+    await expireDueSubscriptions();
     const query = request.query as {
       page?: string;
       limit?: string;
@@ -253,6 +257,7 @@ export const listSubscriptions = async (request: FastifyRequest, reply: FastifyR
 
 export const getSubscriptionById = async (request: FastifyRequest, reply: FastifyReply) => {
   try {
+    await expireDueSubscriptions();
     const { id } = request.params as { id: string };
     const subscription = await SubscriptionModel.findById(id)
       .populate('userId', 'name email')
@@ -283,17 +288,7 @@ export const createSubscription = async (request: FastifyRequest, reply: Fastify
     const payload = await buildSubscriptionPayload(body);
 
     if (payload.userId) {
-      const activeSub = await SubscriptionModel.findOne({
-        userId: payload.userId,
-        status: 'active',
-        $or: [
-          { endDate: { $gte: new Date() } },
-          { endDate: null },
-          { endDate: { $exists: false } },
-        ],
-      })
-        .sort({ endDate: -1 })
-        .lean();
+      const activeSub = await findLiveSubscription(payload.userId);
 
       if (activeSub) {
         const activePlanKey = normalizePlanKey(activeSub.plan);
@@ -381,17 +376,13 @@ export const deleteSubscription = async (request: FastifyRequest, reply: Fastify
       return reply.status(404).send({ success: false, error: 'Subscription not found' });
     }
 
-    // Downgrade user unless they still have another active subscription
-    const otherActive = await SubscriptionModel.findOne({
-      userId: subscription.userId,
-      status: 'active',
-      endDate: { $gte: new Date() },
-    }).lean();
+    // Downgrade user unless they still have another subscription inside its window
+    const otherActive = await findLiveSubscription(subscription.userId);
 
     if (otherActive) {
       await syncUserSubscription(subscription.userId, {
         plan: otherActive.plan,
-        status: otherActive.status,
+        status: 'active',
         endDate: otherActive.endDate,
         planId: otherActive.planId,
       });
@@ -446,17 +437,7 @@ export const createRazorpayOrder = async (request: FastifyRequest, reply: Fastif
 
     // Check if user is already actively subscribed to the same plan
     if (userId) {
-      const activeSub = await SubscriptionModel.findOne({
-        userId,
-        status: 'active',
-        $or: [
-          { endDate: { $gte: new Date() } },
-          { endDate: null },
-          { endDate: { $exists: false } },
-        ],
-      })
-        .sort({ endDate: -1 })
-        .lean();
+      const activeSub = await findLiveSubscription(userId);
 
       if (activeSub) {
         const activePlanKey = normalizePlanKey(activeSub.plan);
@@ -581,17 +562,7 @@ export const verifyRazorpayPayment = async (request: FastifyRequest, reply: Fast
 
     // Check if user is already actively subscribed to the same plan
     if (userId) {
-      const activeSub = await SubscriptionModel.findOne({
-        userId,
-        status: 'active',
-        $or: [
-          { endDate: { $gte: new Date() } },
-          { endDate: null },
-          { endDate: { $exists: false } },
-        ],
-      })
-        .sort({ endDate: -1 })
-        .lean();
+      const activeSub = await findLiveSubscription(userId);
 
       if (activeSub) {
         const activePlanKey = normalizePlanKey(activeSub.plan);

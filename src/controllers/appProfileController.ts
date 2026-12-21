@@ -19,7 +19,7 @@ import { UserViewModel } from '../models/UserView';
 import { TransactionModel } from '../models/Transaction';
 import { logger } from '../lib/logger';
 import uploadHandler from '../lib/uploadHandler';
-import { syncUserSubscription, normalizePlanKey } from './subscriptionController';
+import { resolveLiveEntitlement } from '../lib/subscriptionExpiry';
 
 // Optional user lookup helper
 const getOptionalUserToken = (request: FastifyRequest): string | null => {
@@ -114,50 +114,18 @@ export const getAppProfile = async (request: FastifyRequest, reply: FastifyReply
         }
       }
       if (user) {
-        // Prefer live Subscription records over stale user fields
-        const liveSub = await SubscriptionModel.findOne({
-          userId: userObjectId,
-          status: 'active',
-          $or: [
-            { endDate: { $gte: new Date() } },
-            { endDate: null },
-            { endDate: { $exists: false } },
-          ],
-        })
-          .sort({ endDate: -1 })
-          .lean();
-
-        if (liveSub) {
-          const planKey = (() => {
-            const n = String(liveSub.plan || '').toLowerCase();
-            if (n.includes('premium')) return 'premium';
-            if (n.includes('standard')) return 'standard';
-            if (n.includes('basic')) return 'basic';
-            if (!n || n === 'free') return 'free';
-            return 'standard';
-          })();
-
-          // Heal stale / wrong-cased user.subscriptionPlan ("Standard" vs "standard")
-          if (
-            user.subscriptionPlan !== planKey ||
-            user.subscriptionStatus !== 'active' ||
-            !user.subscriptionExpiry ||
-            (liveSub.endDate &&
-              new Date(user.subscriptionExpiry).getTime() !== new Date(liveSub.endDate).getTime())
-          ) {
-            await UserModel.findByIdAndUpdate(userObjectId, {
-              $set: {
-                subscriptionPlan: planKey,
-                subscriptionStatus: 'active',
-                subscriptionExpiry: liveSub.endDate || null,
-                subscriptionPlanId: liveSub.planId || null,
-              },
-            });
-            (user as any).subscriptionPlan = planKey;
-            (user as any).subscriptionStatus = 'active';
-            (user as any).subscriptionExpiry = liveSub.endDate;
-            (user as any).subscriptionPlanId = liveSub.planId;
-          }
+        // Prefer live Subscription records over stale user fields.
+        // A window that has ended is marked inactive before the profile is built.
+        const access = await resolveLiveEntitlement(userObjectId);
+        const liveSub = access.subscription;
+        if (access.userFound) {
+          const paid =
+            access.entitlement.subscriptionStatus === 'active' &&
+            access.entitlement.subscriptionPlan !== 'free';
+          (user as any).subscriptionPlan = paid ? access.entitlement.subscriptionPlan : 'free';
+          (user as any).subscriptionStatus = paid ? 'active' : access.entitlement.subscriptionStatus;
+          (user as any).subscriptionExpiry = access.entitlement.subscriptionExpiry;
+          (user as any).subscriptionPlanId = paid ? access.entitlement.subscriptionPlanId : null;
         }
 
         // Calculate user sequential number and dynamically format Display ID
@@ -770,29 +738,17 @@ export const updateAppProfile = async (request: FastifyRequest, reply: FastifyRe
     Object.assign(current, updateData);
     await current.save();
 
-    // Sync User.subscription* from any active Subscription now on this account
-    const liveSub = await SubscriptionModel.findOne({
-      userId: current._id,
-      status: 'active',
-      $or: [{ endDate: { $gte: new Date() } }, { endDate: null }, { endDate: { $exists: false } }],
-    })
-      .sort({ endDate: -1 })
-      .lean();
-
-    if (liveSub) {
-      await syncUserSubscription(current._id, {
-        plan: liveSub.plan,
-        status: 'active',
-        endDate: liveSub.endDate,
-        planId: liveSub.planId,
-      });
-    }
+    // Sync User.subscription* from any subscription that is still inside its window.
+    const access = await resolveLiveEntitlement(current._id);
+    const paid =
+      access.entitlement.subscriptionStatus === 'active' &&
+      access.entitlement.subscriptionPlan !== 'free';
 
     const refreshed = await UserModel.findById(current._id).lean();
 
     return reply.send({
       success: true,
-      message: liveSub
+      message: paid
         ? 'Profile updated. Your subscription is now linked to this account.'
         : 'Profile updated successfully',
       data: {
@@ -801,10 +757,10 @@ export const updateAppProfile = async (request: FastifyRequest, reply: FastifyRe
         email: refreshed?.email || current.email,
         avatar: (refreshed as any)?.avatar || (current as any).avatar || null,
         phone: (refreshed as any)?.phone || (current as any).phone || null,
-        subscription: !!liveSub,
-        subscriptionPlan: liveSub ? normalizePlanKey(liveSub.plan) : (refreshed as any)?.subscriptionPlan || 'free',
-        subscriptionStatus: liveSub ? 'active' : (refreshed as any)?.subscriptionStatus || 'inactive',
-        subscriptionExpiry: liveSub?.endDate || (refreshed as any)?.subscriptionExpiry || null,
+        subscription: paid,
+        subscriptionPlan: paid ? access.entitlement.subscriptionPlan : 'free',
+        subscriptionStatus: paid ? 'active' : 'inactive',
+        subscriptionExpiry: access.entitlement.subscriptionExpiry,
       },
     });
   } catch (error: any) {
@@ -916,24 +872,22 @@ export const createProfile = async (request: FastifyRequest, reply: FastifyReply
     const user = await UserModel.findById(userId);
     if (!user) return reply.status(404).send({ success: false, message: 'User not found' });
 
-    // Enforce limits
+    // Enforce limits against the subscription window, not a stale active flag.
     let profileLimitCount = 1;
-    const planName = user.subscriptionPlan || 'free';
-    const isActive = user.subscriptionStatus === 'active' && 
-                     (!user.subscriptionExpiry || user.subscriptionExpiry > new Date());
+    const access = await resolveLiveEntitlement(userId);
+    const planName = access.entitlement.subscriptionPlan || 'free';
+    const isActive =
+      access.entitlement.subscriptionStatus === 'active' && planName !== 'free';
                      
-    if (isActive && planName !== 'free') {
+    if (isActive) {
       const plan = await SubscriptionPlanModel.findOne({ name: { $regex: new RegExp(`^${planName}$`, 'i') } }).lean();
       if (plan) {
         const limit = await PlanLimitModel.findOne({ planId: plan._id }).lean();
         if (limit) profileLimitCount = limit.profileLimitCount;
       } else {
-        // Fallback for active premium users if the exact plan name is not found
+        // Fallback for active paid users if the exact plan name is not found
         profileLimitCount = 4;
       }
-    } else if (isActive) {
-      // If they are active but planName is somehow 'free' or empty, give them premium limits as a fallback
-      profileLimitCount = 4;
     }
 
     if ((user as any).profiles.length >= profileLimitCount) {

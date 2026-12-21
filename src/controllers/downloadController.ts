@@ -5,9 +5,9 @@ import { MovieModel } from '../models/Movie';
 import { UserDownloadModel } from '../models/UserDownload';
 import { SubscriptionPlanModel } from '../models/SubscriptionPlan';
 import { PlanLimitModel } from '../models/PlanLimit';
-import { SubscriptionModel } from '../models/Subscription';
 import { logger } from '../lib/logger';
 import { normalizePlanKey } from './subscriptionController';
+import { findLiveSubscription } from '../lib/subscriptionExpiry';
 
 const formatSizeMB = (sizeBytes: number): string => {
   return sizeBytes ? `${Math.round(sizeBytes / (1024 * 1024))} MB` : 'N/A';
@@ -144,13 +144,7 @@ export async function resolveDownloadLimits(userId: string): Promise<{
   reason?: string;
   limits: any | null;
 }> {
-  const liveSub = await SubscriptionModel.findOne({
-    userId,
-    status: 'active',
-    $or: [{ endDate: { $gte: new Date() } }, { endDate: null }, { endDate: { $exists: false } }],
-  })
-    .sort({ endDate: -1 })
-    .lean();
+  const liveSub = await findLiveSubscription(userId);
 
   const user = await UserModel.findById(userId)
     .select('subscriptionStatus subscriptionExpiry subscriptionPlan subscriptionPlanId')

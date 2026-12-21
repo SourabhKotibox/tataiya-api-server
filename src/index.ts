@@ -38,6 +38,12 @@ async function startServer() {
   try {
     await Promise.all([connectMongoDB(), connectRedis()]);
     try {
+      const { startSubscriptionExpirySweep } = await import('./lib/subscriptionExpiry.js');
+      startSubscriptionExpirySweep();
+    } catch (err) {
+      logger.error({ err }, 'Subscription expiry sweep did not start');
+    }
+    try {
       await startVideoProcessingWorker();
     } catch (err) {
       logger.error({ err }, 'Video processing worker did not start; API stays up and uploads return errors instead of exiting');

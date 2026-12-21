@@ -6,6 +6,7 @@ import { UserModel } from '../models/User';
 import { SubscriptionPlanModel } from '../models/SubscriptionPlan';
 import { PlanLimitModel } from '../models/PlanLimit';
 import { logger } from '../lib/logger';
+import { resolveLiveEntitlement } from '../lib/subscriptionExpiry';
 
 const toAbsoluteUrl = (
   request: FastifyRequest,
@@ -93,14 +94,21 @@ const pickDownloadUrl = (movie: any, request: FastifyRequest): string => {
 };
 
 const userCanDownload = async (userId: string): Promise<{ ok: boolean; message?: string }> => {
+  const access = await resolveLiveEntitlement(userId);
   const user = await UserModel.findById(userId)
     .select('subscriptionStatus subscriptionExpiry subscriptionPlan subscriptionPlanId')
     .lean();
   if (!user) return { ok: false, message: 'User not found' };
 
   const isActive =
-    user.subscriptionStatus === 'active' &&
-    (!user.subscriptionExpiry || user.subscriptionExpiry > new Date());
+    access.entitlement.subscriptionStatus === 'active' &&
+    access.entitlement.subscriptionPlan !== 'free';
+
+  // Expired and cancelled accounts are not the free tier. The free-tier
+  // fallback below is only for a user who is still marked active on free.
+  if (!isActive && access.entitlement.subscriptionStatus !== 'active') {
+    return { ok: false, message: 'Active subscription required to download.' };
+  }
 
   // Free users: allow download only if a free plan limit enables it (usually false)
   let planId = user.subscriptionPlanId;

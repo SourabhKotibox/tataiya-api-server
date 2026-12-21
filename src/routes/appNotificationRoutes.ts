@@ -3,6 +3,7 @@ import { authenticate } from '../middlewares/auth';
 import { NotificationModel } from '../models/Notification';
 import { UserModel } from '../models/User';
 import mongoose from 'mongoose';
+import { resolveLiveEntitlement } from '../lib/subscriptionExpiry';
 
 export default async function (fastify: FastifyInstance) {
   fastify.addHook('preHandler', authenticate);
@@ -12,6 +13,7 @@ export default async function (fastify: FastifyInstance) {
       const user = request.user;
       if (!user) return reply.status(401).send({ success: false, message: 'Unauthorized' });
 
+      const access = await resolveLiveEntitlement(user.id);
       const dbUser = await UserModel.findById(user.id);
       if (!dbUser) return reply.status(404).send({ success: false, message: 'User not found' });
 
@@ -27,7 +29,7 @@ export default async function (fastify: FastifyInstance) {
         ]
       };
 
-      if (dbUser.subscriptionStatus === 'active') {
+      if (access.entitlement.subscriptionStatus === 'active' && access.entitlement.subscriptionPlan !== 'free') {
         // Assume users with active subscription are 'premium'
         query.$or.push({ targetAudience: 'premium' }); 
       } else {

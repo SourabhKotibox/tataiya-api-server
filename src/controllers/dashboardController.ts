@@ -10,6 +10,7 @@ import { SettingsModel } from '../models/Settings';
 import { MediaFileModel } from '../models/MediaFile';
 import { AdModel } from '../models/Ad';
 import mongoose from 'mongoose';
+import { expireDueSubscriptions } from '../lib/subscriptionExpiry';
 
 // Helper to determine date range
 const getDateFilter = (query: any) => {
@@ -54,6 +55,7 @@ const getGroupingFormat = (dateFilter: any) => {
 
 export const getDashboardStats = async (request: FastifyRequest, reply: FastifyReply) => {
   try {
+    await expireDueSubscriptions();
     const query = request.query as any;
     const dateFilter = getDateFilter(query);
 
@@ -75,6 +77,7 @@ export const getDashboardStats = async (request: FastifyRequest, reply: FastifyR
       TransactionModel.countDocuments(),
       ReviewModel.countDocuments(),
       SubscriptionModel.countDocuments({
+        status: 'active',
         endDate: {
           $gte: new Date(),
           $lte: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
