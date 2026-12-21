@@ -276,18 +276,50 @@ export async function generatePresignedUrl(
   };
 }
 
+/**
+ * Presigned GetObject URLs are minted for the Spaces origin host. Players that
+ * follow that host skip the CDN and wait on a cross-region download. The
+ * DigitalOcean CDN forwards the original signed query to the origin, so the
+ * same signature plays from the edge. Query strings are preserved verbatim —
+ * re-encoding them would invalidate the signature.
+ */
+export function toSpacesCdnUrl(url: string): string {
+  const match = url.match(/^https?:\/\/([^/?#]+)/i);
+  if (!match) return url;
+  const host = match[1].toLowerCase();
+  if (!host.endsWith('.digitaloceanspaces.com') || host.includes('.cdn.')) return url;
+  const labels = host.split('.');
+  if (labels.length !== 4 || !labels[0] || !labels[1]) return url;
+  const cdnHost = `${labels[0]}.${labels[1]}.cdn.digitaloceanspaces.com`;
+  return url.replace(`//${match[1]}`, `//${cdnHost}`);
+}
+
+const signedPlaybackCache = new Map<string, { url: string; expiresAt: number }>();
+
 export async function getSignedObjectUrl(key: string, expiresIn = 604800): Promise<string> {
+  const now = Date.now();
+  const cacheKey = `${expiresIn}:${key}`;
+  const cached = signedPlaybackCache.get(cacheKey);
+  if (cached && cached.expiresAt - now > 60_000) return cached.url;
+
   const settings = await getS3Settings();
   if (!settings.accessKeyId || !settings.secretAccessKey) {
     throw new Error('Remote storage credentials are not configured');
   }
 
   const s3Client = await getS3Client();
-  return getSignedUrl(
+  const signed = await getSignedUrl(
     s3Client,
     new GetObjectCommand({ Bucket: settings.bucket, Key: key }),
     { expiresIn }
   );
+  const url = toSpacesCdnUrl(signed);
+  if (signedPlaybackCache.size > 2000) signedPlaybackCache.clear();
+  signedPlaybackCache.set(cacheKey, {
+    url,
+    expiresAt: now + Math.min(expiresIn * 1000, 6 * 60 * 60 * 1000),
+  });
+  return url;
 }
 
 export async function uploadToS3(

@@ -4,6 +4,7 @@ import { describePlanPeriod, websitePlanPeriod } from './planPeriod';
 import {
   contentIsSeries,
   extractStorageKey,
+  lookupReadyTrailerHls,
   resolveContentPlayback,
   resolveStoredMediaUrl,
 } from './bannerPlayback';
@@ -32,6 +33,36 @@ test('storage keys are not rewritten as /uploads paths', async () => {
 test('HLS playlists use the public URL so relative segments stay reachable', async () => {
   const hls = await resolveStoredMediaUrl(null, 'hls/movies/abc/master.m3u8', signDeps);
   assert.equal(hls, 'https://cdn.example/hls/movies/abc/master.m3u8');
+});
+
+test('signed Spaces originals are served from the CDN host', async () => {
+  const signed = await resolveStoredMediaUrl(null, 'media/trailers/hero.mp4', {
+    sign: async (key) =>
+      `https://tataiya.sgp1.digitaloceanspaces.com/${key}?X-Amz-Signature=abc&X-Amz-Credential=DO00%2Fexample`,
+    publicUrl: async (key) => `https://tataiya.sgp1.cdn.digitaloceanspaces.com/${key}`,
+    localFileUrl: () => null,
+    absoluteLocal: () => null,
+  });
+  assert.equal(
+    signed,
+    'https://tataiya.sgp1.cdn.digitaloceanspaces.com/media/trailers/hero.mp4?X-Amz-Signature=abc&X-Amz-Credential=DO00%2Fexample'
+  );
+});
+
+test('completed trailer transcodes are preferred over the original file', async () => {
+  const found = await lookupReadyTrailerHls(
+    ['https://tataiya.sgp1.digitaloceanspaces.com/media/trailers/hero.mp4?X-Amz-Signature=abc'],
+    async (keys) => {
+      assert.deepEqual(keys, ['media/trailers/hero.mp4']);
+      return 'https://tataiya.sgp1.cdn.digitaloceanspaces.com/hls/media/1/index.m3u8';
+    }
+  );
+  assert.equal(found, 'https://tataiya.sgp1.cdn.digitaloceanspaces.com/hls/media/1/index.m3u8');
+
+  const ignored = await lookupReadyTrailerHls(['https://cdn.example/posters/hero.jpg'], async () => {
+    throw new Error('finder should not run without a storage key');
+  });
+  assert.equal(ignored, null);
 });
 
 test('banner playback prefers a direct trailer, then episode, then the movie', async () => {
@@ -89,6 +120,23 @@ test('banner playback prefers a direct trailer, then episode, then the movie', a
     resolve
   );
   assert.equal(youtube.videoUrl, 'https://cdn.example/media/movies/full.mp4');
+
+  const fullFileStoredAsTrailer = await resolveContentPlayback(
+    {
+      bannerTrailer: 'media/episodes/ep1.mp4',
+      episodeVideos: ['hls/episodes/ep1/master.m3u8', 'media/episodes/ep1.mp4'],
+      episodeDuration: 1200,
+      isSeries: true,
+    },
+    resolve
+  );
+  assert.equal(fullFileStoredAsTrailer.videoUrl, 'https://cdn.example/hls/episodes/ep1/master.m3u8');
+  assert.equal(fullFileStoredAsTrailer.hlsUrl, fullFileStoredAsTrailer.videoUrl);
+  assert.equal(fullFileStoredAsTrailer.isTrailer, false);
+  assert.equal(fullFileStoredAsTrailer.isEpisodePreview, true);
+  assert.equal(fullFileStoredAsTrailer.startSeconds, 600);
+
+  assert.equal(series.startSeconds, 0);
 });
 
 test('series, tv shows and movies are distinguished from each other', () => {
