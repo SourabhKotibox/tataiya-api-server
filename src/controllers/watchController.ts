@@ -11,7 +11,7 @@ import { UserWatchProgressModel } from '../models/UserWatchProgress';
 import '../models/Actor';
 import '../models/Director';
 import { logger } from '../lib/logger';
-import { canAccessContent, requiresSubscription } from '../lib/subscriptionAccess';
+import { canAccessContent, requiresSubscription, resolveEffectiveUserPlan } from '../lib/subscriptionAccess';
 
 // Plan hierarchy
 const PLAN_LEVELS: Record<string, number> = {
@@ -47,13 +47,12 @@ const getOptionalUser = async (request: FastifyRequest): Promise<{ userId: strin
     const decoded = server.jwt.verify(authHeader.slice(7)) as any;
     if (!decoded?.id) return null;
 
-    const user = await UserModel.findById(decoded.id).select('subscriptionPlan subscriptionStatus subscriptionExpiry').lean();
+    const user = await UserModel.findById(decoded.id).select('_id').lean();
     if (!user) return null;
 
     const profileId = request.headers['x-profile-id'] as string | undefined;
-
-    const isActive = user.subscriptionStatus === 'active' && (!user.subscriptionExpiry || user.subscriptionExpiry > new Date());
-    return { userId: decoded.id, userPlan: isActive ? (user.subscriptionPlan || 'free') : 'free', profileId };
+    const userPlan = await resolveEffectiveUserPlan(decoded.id);
+    return { userId: decoded.id, userPlan, profileId };
   } catch {
     return null;
   }

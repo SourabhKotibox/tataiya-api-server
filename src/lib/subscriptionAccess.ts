@@ -2,8 +2,12 @@
  * Central subscription / lock helpers for all app + web APIs.
  *
  * Source of truth for "active plan":
- * 1. Live Subscription row (status=active, endDate not expired)
+ * 1. Live Subscription row whose window has not ended (status stays active only until endDate)
  * 2. Fallback: User.subscription* fields (active + not expired + paid plan)
+ *
+ * A subscription past its end date, or past 30 days when no end date was stored,
+ * does not grant access. resolveLiveEntitlement also marks that row inactive.
+ * SubscriptionPlan templates are not entitlements and are never expired here.
  *
  * Playback rules:
  * - Free movie / episode -> unlocked for everyone
@@ -11,8 +15,7 @@
  */
 
 import mongoose from 'mongoose';
-import { SubscriptionModel } from '../models/Subscription';
-import { UserModel } from '../models/User';
+import { entitlementGrantsAccess, resolveLiveEntitlement } from './subscriptionExpiry';
 
 export const PLAN_LEVELS: Record<string, number> = {
   free: 0,
@@ -77,44 +80,14 @@ export async function resolveEffectiveUserPlan(
 ): Promise<string> {
   if (!userId || !mongoose.Types.ObjectId.isValid(String(userId))) return 'free';
 
-  const oid = new mongoose.Types.ObjectId(String(userId));
-  const now = new Date();
-
-  const liveSub = await SubscriptionModel.findOne({
-    userId: oid,
-    status: 'active',
-    $or: [{ endDate: { $gte: now } }, { endDate: null }, { endDate: { $exists: false } }],
-  })
-    .sort({ endDate: -1 })
-    .lean();
-
-  if (liveSub) {
-    const planKey = normalizePlan(liveSub.plan);
+  const { subscription, entitlement } = await resolveLiveEntitlement(userId);
+  if (subscription && entitlementGrantsAccess(entitlement)) {
+    const planKey = normalizePlan(subscription.plan);
     if (planKey === 'free') return 'free';
-
-    // Keep User document in sync with the live subscription row
-    try {
-      await UserModel.findByIdAndUpdate(oid, {
-        $set: {
-          subscriptionPlan: liveSub.plan || planKey,
-          subscriptionStatus: 'active',
-          subscriptionExpiry: liveSub.endDate || null,
-          subscriptionPlanId: liveSub.planId || null,
-          subscriptionPlanName: liveSub.plan || null,
-        },
-      });
-    } catch {
-      // Non-fatal - still return the live plan for this request
-    }
-
-    return liveSub.plan || planKey;
+    return subscription.plan || planKey;
   }
-
-  // No live Subscription row - use User fields (legacy / admin-set)
-  const user = await UserModel.findById(oid)
-    .select('subscriptionPlan subscriptionStatus subscriptionExpiry')
-    .lean();
-  return effectiveUserPlan(user);
+  if (entitlementGrantsAccess(entitlement)) return entitlement.subscriptionPlan;
+  return 'free';
 }
 
 /**

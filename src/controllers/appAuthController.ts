@@ -7,63 +7,24 @@ import { UserModel } from '../models/User';
 import { SubscriptionPlanModel } from '../models/SubscriptionPlan';
 import { PlanLimitModel } from '../models/PlanLimit';
 import { LanguageModel } from '../models/Language';
-import { SubscriptionModel } from '../models/Subscription';
 import { MessageCentralService } from '../services/messageCentralService';
+import { resolveLiveEntitlement } from '../lib/subscriptionExpiry';
 import { sendTemplateEmail } from '../lib/email';
 import { SettingsModel } from '../models/Settings';
-import { normalizePlanKey } from './subscriptionController';
 
 const messageCentralService = new MessageCentralService();
 
 /** Prefer live Subscription rows so admin-created plans show on login immediately */
 async function resolveSubscriptionPayload(user: any) {
-  const userId = user._id;
-  const liveSub = await SubscriptionModel.findOne({
-    userId,
-    status: 'active',
-    $or: [{ endDate: { $gte: new Date() } }, { endDate: null }, { endDate: { $exists: false } }],
-  })
-    .sort({ endDate: -1 })
-    .lean();
-
-  if (liveSub) {
-    const planKey = normalizePlanKey(liveSub.plan);
-    if (
-      user.subscriptionPlan !== planKey ||
-      user.subscriptionStatus !== 'active' ||
-      !user.subscriptionExpiry ||
-      (liveSub.endDate &&
-        new Date(user.subscriptionExpiry).getTime() !== new Date(liveSub.endDate).getTime())
-    ) {
-      await UserModel.findByIdAndUpdate(userId, {
-        $set: {
-          subscriptionPlan: planKey,
-          subscriptionStatus: 'active',
-          subscriptionExpiry: liveSub.endDate || null,
-          subscriptionPlanId: liveSub.planId || null,
-        },
-      });
-    }
-    return {
-      subscriptionPlan: planKey,
-      subscriptionStatus: 'active' as const,
-      subscriptionExpiry: liveSub.endDate || null,
-      subscription: true,
-    };
-  }
-
-  const plan = String(user.subscriptionPlan || 'free').toLowerCase();
-  const status = String(user.subscriptionStatus || 'inactive').toLowerCase();
-  const expiry = user.subscriptionExpiry || null;
+  const access = await resolveLiveEntitlement(user._id);
   const active =
-    status === 'active' &&
-    plan !== 'free' &&
-    (!expiry || new Date(expiry) > new Date());
+    access.entitlement.subscriptionStatus === 'active' &&
+    access.entitlement.subscriptionPlan !== 'free';
 
   return {
-    subscriptionPlan: active ? plan : 'free',
-    subscriptionStatus: active ? 'active' : 'inactive',
-    subscriptionExpiry: expiry,
+    subscriptionPlan: active ? access.entitlement.subscriptionPlan : 'free',
+    subscriptionStatus: active ? ('active' as const) : ('inactive' as const),
+    subscriptionExpiry: access.entitlement.subscriptionExpiry,
     subscription: active,
   };
 }
@@ -189,13 +150,14 @@ export const verifyOtp = async (request: FastifyRequest, reply: FastifyReply) =>
 
     // ── Manage Device Limits ──────────────────────────────────────────────────
     if (deviceId) {
-      // Find plan limits
+      // Find plan limits. Expire a finished window before counting devices.
       let deviceLimitCount = 1; // Default
-      const planName = userDoc.subscriptionPlan || 'free';
-      const isActive = userDoc.subscriptionStatus === 'active' && 
-                       (!userDoc.subscriptionExpiry || userDoc.subscriptionExpiry > new Date());
+      const access = await resolveLiveEntitlement(userDoc._id);
+      const planName = access.entitlement.subscriptionPlan || 'free';
+      const isActive =
+        access.entitlement.subscriptionStatus === 'active' && planName !== 'free';
                        
-      if (isActive && planName !== 'free') {
+      if (isActive) {
         const plan = await SubscriptionPlanModel.findOne({ name: planName }).lean();
         if (plan) {
           const limit = await PlanLimitModel.findOne({ planId: plan._id }).lean();

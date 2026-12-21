@@ -9,8 +9,8 @@ import { UserModel } from '../models/User';
 import { LanguageModel } from '../models/Language';
 import { UserWatchProgressModel } from '../models/UserWatchProgress';
 import { AppSettingModel } from '../models/AppSetting';
-import { SubscriptionModel } from '../models/Subscription';
 import { logger } from '../lib/logger';
+import { findLiveSubscription } from '../lib/subscriptionExpiry';
 import mongoose from 'mongoose';
 
 import { buildShareUrl } from '../lib/config';
@@ -37,13 +37,7 @@ const getAuthData = async (
       const decoded = server.jwt.verify(authHeader.slice(7)) as any;
       userId = decoded?.id || null;
       if (userId) {
-        const liveSub = await SubscriptionModel.findOne({
-          userId,
-          status: 'active',
-          $or: [{ endDate: { $gte: new Date() } }, { endDate: null }, { endDate: { $exists: false } }],
-        })
-          .sort({ endDate: -1 })
-          .lean();
+        const liveSub = await findLiveSubscription(userId);
         if (liveSub) {
           const livePlan = normalizePlanKey(liveSub.plan);
           if (livePlan !== 'free') {

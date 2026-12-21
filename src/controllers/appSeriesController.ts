@@ -6,6 +6,7 @@ import { UserModel } from '../models/User';
 import { UserLikeModel } from '../models/UserLike';
 import { UserWishlistModel } from '../models/UserWishlist';
 import { logger } from '../lib/logger';
+import { resolveEffectiveUserPlan } from '../lib/subscriptionAccess';
 import { buildShareUrl } from '../lib/config';
 import { isS3Configured, getS3PublicUrl } from '../lib/s3';
 
@@ -46,11 +47,11 @@ const getOptionalUser = async (request: FastifyRequest): Promise<{ userId: strin
     const decoded = server.jwt.verify(authHeader.slice(7)) as any;
     if (!decoded?.id) return null;
 
-    const user = await UserModel.findById(decoded.id).select('subscriptionPlan subscriptionStatus subscriptionExpiry').lean();
+    const user = await UserModel.findById(decoded.id).select('_id').lean();
     if (!user) return { userId: decoded.id, userPlan: 'free' };
 
-    const isActive = user.subscriptionStatus === 'active' && (!user.subscriptionExpiry || user.subscriptionExpiry > new Date());
-    return { userId: decoded.id, userPlan: isActive ? (user.subscriptionPlan || 'free') : 'free' };
+    const userPlan = await resolveEffectiveUserPlan(decoded.id);
+    return { userId: decoded.id, userPlan };
   } catch {
     return null;
   }

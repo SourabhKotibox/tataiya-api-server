@@ -39,4 +39,7 @@ const SubscriptionSchema = new Schema<ISubscription>(
   { timestamps: true }
 );
 
+SubscriptionSchema.index({ status: 1, endDate: 1 });
+SubscriptionSchema.index({ userId: 1, status: 1, endDate: -1 });
+
 export const SubscriptionModel = mongoose.model<ISubscription>('Subscription', SubscriptionSchema);
